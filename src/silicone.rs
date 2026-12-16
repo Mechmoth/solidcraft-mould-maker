@@ -17,7 +17,7 @@
 
 use serde_json::{json, Value};
 
-use crate::boxm::{Bx, EarSpec};
+use crate::boxm::{Bx, ClipSpec, EarSpec};
 use crate::build::{between, created, spread};
 use crate::geom::{self, grow, hull, inside_depth, simplify, AxisRays, P2, V3};
 use crate::{round1, Params, Prep, Runner, HOST_CALLS};
@@ -228,11 +228,15 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     let slant = (1.0 + tan_a * tan_a).sqrt();
     // Ears stop short of both bases' rims.
     let (b0, b1) = ((lip_h + 4.0).max(rim_h + 1.0), (height - rim_h - 1.0) * slant);
-    let mut pos = spread(b0 + 15.0, b1 - 15.0, 150.0, 2);
+    // Wedge clips sit where the bolts would, clear of the 45° ends of the ears.
+    let clips = p.clips();
+    let clip_w = 16.0;
+    let end = if clips { fw + 0.5 * clip_w + 1.0 } else { 15.0 };
+    let mut pos = spread(b0 + end, b1 - end, 150.0, 2);
     if pos.is_empty() {
         pos = vec![0.5 * (b0 + b1)];
     }
-    let mut row: Vec<(bool, f64)> = if bolt_d > 0.0 { pos.iter().map(|b| (true, *b)).collect() } else { vec![] };
+    let mut row: Vec<(bool, f64)> = if bolt_d > 0.0 || clips { pos.iter().map(|b| (true, *b)).collect() } else { vec![] };
     if dowel_d > 0.0 {
         row.extend(between(&pos).into_iter().take(1).map(|b| (false, b)));
     }
@@ -248,7 +252,7 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
             hoops.push(z);
         }
     }
-    let planned = prep.calls + calls + 115 + 5 * hoops.len() + 2 * (7 + row.len()) + 2 * across.len() + sockets.len() + prep.finish_calls();
+    let planned = prep.calls + calls + 115 + if clips { 40 } else { 0 } + 5 * hoops.len() + 2 * (7 + row.len()) + 2 * across.len() + sockets.len() + prep.finish_calls();
     if planned > HOST_CALLS {
         return Err(format!("This mould needs about {planned} SolidCraft commands, more than one plugin run may make ({HOST_CALLS})."));
     }
@@ -344,7 +348,10 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     b.r.progress(0.5, "bolting ears");
     let hole = bolt_d.max(dowel_d);
     let root = (0.5 * fw - 0.5 * hole - 1.0).clamp(0.0, 6.0);
-    let es = EarSpec { f, fw, ov: 1.0_f64.min(w - 0.5), eps, bolt_d, dowel_d, root, pry: 12.0, chamfer: true };
+    let taper = if clips { 5f64.to_radians().tan() } else { 0.0 };
+    let es = EarSpec { f, fw, ov: 1.0_f64.min(w - 0.5), eps, bolt_d, dowel_d, root, pry: 12.0, chamfer: true, taper };
+    let travel = 4.0;
+    let cs = ClipSpec { width: clip_w, jaw: 3.5, spine: 5.0, seat: root + 0.5 + travel };
     let (mut ears_pos, mut ears_neg) = (Vec::new(), Vec::new());
     let (mut bolts, mut dowels) = (0, 0);
     for (o, e, u) in &seams {
@@ -417,7 +424,7 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         b.r.progress(0.85, "lugs");
         let a_lo = root + 0.3;
         let (c0, c1) = (f + 0.2, f + 0.2 + lug_t);
-        let reach = 0.5 * bolt_d + 6.0;
+        let reach = if clips { 0.5 * clip_w + 2.0 } else { 0.5 * bolt_d + 6.0 };
         // A 45° gusset on the lug's outer face, standing on the print bed (each base prints plate
         // down), against the bolt pulling the lug towards the ear.
         // 10 mm out from the lug, up 60% of its height.
@@ -428,9 +435,16 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         ] {
             let mut tabs = Vec::new();
             for (o, e, u) in &seams {
-                let tab = b.first("solid.box", json!({"corner": [a_lo, b_lo, c0], "length": fw - a_lo, "width": b_hi - b_lo, "height": c1 - c0, "body_name": "Lug"}))?;
-                let drill = b.first("solid.cylinder", json!({"diameter": bolt_d, "height": c1 - c0 + 2.0, "base": [0.5 * fw, at, c0 - 1.0], "axis": [0, 0, 1], "body_name": "Lug hole"}))?;
-                b.combine(&tab, &[drill], "cut", false)?;
+                let tab = if clips {
+                    // Lying on the ear's sloped face, with the same slope outside for the clip.
+                    let lug = vec![[a_lo, es.face(a_lo) + 0.2], [fw, es.face(fw) + 0.2], [fw, es.face(fw) + 0.2 + lug_t], [a_lo, es.face(a_lo) + 0.2 + lug_t]];
+                    b.profile_body(&lug, b_lo, b_hi - b_lo, "Lug")?
+                } else {
+                    let tab = b.first("solid.box", json!({"corner": [a_lo, b_lo, c0], "length": fw - a_lo, "width": b_hi - b_lo, "height": c1 - c0, "body_name": "Lug"}))?;
+                    let drill = b.first("solid.cylinder", json!({"diameter": bolt_d, "height": c1 - c0 + 2.0, "base": [0.5 * fw, at, c0 - 1.0], "axis": [0, 0, 1], "body_name": "Lug hole"}))?;
+                    b.combine(&tab, &[drill], "cut", false)?;
+                    tab
+                };
                 let n = geom::cross(*u, *e);
                 let rot = geom::Rot::from_columns(*u, *e, n);
                 let mut mv = json!({"bodies": [tab], "translate": o});
@@ -455,6 +469,26 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
             b.run("solid.combine", json!({"target": target, "tools": tabs, "operation": "join"}))?;
         }
     }
+    // ---------- clips: one of each kind, made in place; the report says how many to print ----------
+    let mut clip_bodies: Vec<String> = Vec::new();
+    let (mut lug_clips, mut ear_clips) = (0usize, 0usize);
+    if clips {
+        let fasteners: Vec<f64> = row.iter().filter(|(c, _)| *c).map(|(_, b)| *b).collect();
+        let lug_at: Vec<f64> = match (fasteners.first(), fasteners.last()) {
+            (Some(&lo), Some(&hi)) if hi > lo => vec![lo, hi],
+            (Some(&lo), _) => vec![lo],
+            _ => vec![],
+        };
+        lug_clips = lug_at.len() * seams.len();
+        ear_clips = fasteners.iter().filter(|b| !lug_at.contains(b)).count() * seams.len();
+        let (o, e, u) = seams[0];
+        if let Some(&at) = lug_at.first() {
+            clip_bodies.push(b.clip(&es, &cs, o, e, u, at, 0.2 + lug_t, &free("Mould lug clip"))?);
+        }
+        if let Some(&at) = fasteners.iter().find(|b| !lug_at.contains(b)) {
+            clip_bodies.push(b.clip(&es, &cs, o, e, u, at, 0.0, &free("Mould clip"))?);
+        }
+    }
     // Bolt lengths: what they clamp, plus two washers and a nut, up to a stock length.
     let stock = |grip: f64| -> f64 {
         let need = grip + 2.0 + 0.8 * bolt_d + 2.0;
@@ -462,7 +496,8 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     };
 
     // ---------- does every piece fit the printer? ----------
-    let all = vec![plug.clone(), pos_half.clone(), neg_half.clone(), base.clone(), cast.clone()];
+    let mut all = vec![plug.clone(), pos_half.clone(), neg_half.clone(), base.clone(), cast.clone()];
+    all.extend(clip_bodies.iter().cloned());
     let m = b.run("inspect.measure", json!({"bodies": all}))?;
     let mut bed = [p.bed.x, p.bed.y, p.bed.z];
     bed.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -518,14 +553,16 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         "sleeve": [pos_half, neg_half],
         "silicone_base": base,
         "casting_base": cast,
-        "pieces": 5,
+        "pieces": all.len(),
+        "clips": if clips { json!({"bodies": clip_bodies, "lug_clips_to_print": lug_clips, "ear_clips_to_print": ear_clips,
+                                   "note": "tap each clip towards the wall until tight; PETG holds best"}) } else { Value::Null },
         "silicone": {"thickness_mm": t, "volume_ml": silicone_ml.round(), "mass_g_at_sg_1_05": (silicone_ml * 1.05).round(),
                      "pour_to_mm_above_open_face": round1(height)},
         "taper_deg": (taper_deg * 100.0).round() / 100.0,
         "split": if split_y { "across Y" } else { "across X" },
         "rods": rods,
-        "bolts": {"size": p.bolt, "ear_bolts": bolts.saturating_sub(lug_bolts), "ear_bolt_length_mm": stock(2.0 * f),
-                  "lug_bolts": lug_bolts, "lug_bolt_length_mm": stock(2.0 * f + 0.2 + lug_t)},
+        "bolts": if clips { Value::Null } else { json!({"size": p.bolt, "ear_bolts": bolts.saturating_sub(lug_bolts), "ear_bolt_length_mm": stock(2.0 * f),
+                  "lug_bolts": lug_bolts, "lug_bolt_length_mm": stock(2.0 * f + 0.2 + lug_t)}) },
         "dowel_holes": {"diameter_mm": p.dowel_diameter, "count": dowels},
         "base_rod_sockets": sockets.len(),
         "sizes": sizes,
