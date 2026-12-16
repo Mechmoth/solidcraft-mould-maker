@@ -60,8 +60,15 @@ pub fn bolt_clearance(size: &str) -> Option<f64> {
         "M5" => Some(5.5),
         "M6" => Some(6.6),
         "M8" => Some(9.0),
-        "None" => Some(0.0),
+        "None" | "Clips" => Some(0.0),
         _ => None,
+    }
+}
+
+impl Params {
+    /// Wedge clips in place of bolts.
+    pub fn clips(&self) -> bool {
+        self.bolt == "Clips"
     }
 }
 
@@ -114,7 +121,7 @@ pub fn validate(p: &Params) -> Result<(), (String, String)> {
     if p.sectors == 1 || p.sectors > 64 {
         return bad("sectors", "Sectors must be 0 (the plugin chooses) or 2 to 64.".into());
     }
-    let Some(bc) = bolt_clearance(&p.bolt) else { return bad("bolt", "Choose M4, M5, M6, M8 or None.".into()) };
+    let Some(bc) = bolt_clearance(&p.bolt) else { return bad("bolt", "Choose M4, M5, M6, M8, Clips or None.".into()) };
     let hole = bc.max(if p.dowel_diameter > 0.0 { p.dowel_diameter + 0.1 } else { 0.0 });
     if hole > 0.0 && p.flange_width < 2.5 * hole {
         let what = if bc >= p.dowel_diameter { format!("{} bolts", p.bolt) } else { format!("{} mm dowels", p.dowel_diameter) };
@@ -401,6 +408,9 @@ pub fn prepare<R: Runner>(r: &mut R, p: &Params) -> Result<Prep, String> {
 /// now and the back plate on the next run (which finds the jacket already there).
 pub fn round_mould<R: Runner>(r: &mut R, p: &Params) -> Result<Value, String> {
     validate(p).map_err(|(_, why)| why)?;
+    if p.clips() {
+        return Err("Round mould doesn't make clips yet: choose a bolt size, or None for clamps.".into());
+    }
     r.progress(0.02, "reading the part");
     let prep = prepare(r, p)?;
     let (lo, hi) = (prep.lo, prep.hi);

@@ -1,6 +1,6 @@
 # Mould Maker
 
-A SolidCraft plugin that turns a part into a 3D-printable mould, bolted together and split into
+A SolidCraft plugin that turns a part into a 3D-printable mould, bolted or clipped together and split into
 pieces that fit your printer. Made for casting concrete and GFRC (glass-fibre reinforced
 concrete), where the part is cast with one face open: the face you pour into and trowel.
 
@@ -74,29 +74,42 @@ The plugin makes five pieces:
 | Piece | What it's for |
 |---|---|
 | Plug | The part itself, printed, to cast the silicone round |
-| Sleeve A and B | A 3 mm shell split across the part's narrow sides, with hoops, bolting ears and pry slots |
+| Sleeve A and B | A 3 mm shell split across the part's narrow sides, with hoops, ears and pry slots |
 | Silicone base | Holds the plug and the sleeve while the silicone is poured; sealing ridge and rod sockets |
 | Casting base | Holds the sleeve and backs the silicone while the concrete is poured |
 
 The run's result lists the silicone needed, the steel rods for any round holes through the part,
-the bolts, and an estimate of the PLA for each piece.
+the bolts or clips, and an estimate of the PLA for each piece.
 
 **Process**
 
 1. **Silicone.** Stand any lengthwise rods in their sockets in the silicone base and slide the
    plug over them, open face down. Put a thin bead of plasticine or sealant in the groove under
-   the sleeve's foot, bolt the sleeve halves round the plug and to the base's lugs, and push any
+   the sleeve's foot, bolt or clip the sleeve halves round the plug and to the base's lugs, and push any
    cross rods through. Tape the outside of the seams. Pour the silicone in one spot, right up to
    the sleeve's rim, and let it cure.
-2. **Turn it over.** Pull the cross rods, turn the mould over onto the casting base and bolt it to
-   the lugs. Lift off the silicone base, pull the lengthwise rods and the plug out.
+2. **Turn it over.** Pull the cross rods, turn the mould over onto the casting base and bolt or clip
+   it to the lugs. Lift off the silicone base, pull the lengthwise rods and the plug out.
 3. **Concrete.** Put the rods back (waxed or greased), apply release agent, pour, vibrate and
    trowel flush with the rim.
-4. **Demould.** Pull the rods, unbolt the sleeve (the pry slots help), peel the silicone off.
+4. **Demould.** Pull the rods, unbolt or unclip the sleeve (the pry slots help), peel the silicone off.
 
 The sleeve's inside follows the part's outline grown by the silicone thickness, and tapers at no
 more than the part's own draft, so the liner is never thinner than you set and slides out of the
 sleeve.
+
+## Clips instead of bolts
+
+Set **Bolts** to **Clips** on the box or silicone mould and the joints are held by printed C-clips
+instead of nuts and bolts. The ears taper at 5°, thickest at the mould wall, so a clip slid on
+from the outside wedges tighter the further you push it. Tap it home with a mallet; tap it off
+the same way.
+
+The run makes one clip of each kind in place on the mould, so you can see where they go, and the
+result says how many of each to print. The silicone mould has two kinds: lug clips for the ends
+of each seam, which also grip the base's lug, and ear clips for the positions between.
+
+Round mould doesn't make clips yet: choose a bolt size, or None for clamps.
 
 ## Fields
 
@@ -109,7 +122,7 @@ sleeve.
 | Back plate | 20 mm | | Plate on the side opposite the open face |
 | Flange width | 25 mm | 16 mm | How far the flanges stand out; at least 2.5 × the bolt hole |
 | Flange thickness | 16 mm | 10 mm | Both flanges of a joint together |
-| Bolts | M6 | M5 | Clearance holes for M4, M5, M6 or M8; None for clamps |
+| Bolts | M6 | M5 | Clearance holes for M4, M5, M6 or M8; Clips for printed wedge clips (box and silicone); None for clamps |
 | Dowel pins | 6 mm | 6 mm | One dowel hole per joint; 0 for none |
 | Sectors (round) | 0 | | 0 picks the fewest pieces; 2 to 64 forces a count |
 | Core pin diameter, angle, height (round) | 0 | | One side hole: diameter, direction from +X, centre height from the open face |
@@ -120,6 +133,8 @@ sleeve.
 - **Silicone sleeve halves:** stand them on either end. Nothing sticks out flat (hoops, ear ends,
   foot band and lip are all 45°), so they print without supports.
 - **Bases:** plate down, supports off. The bolt holes in the lugs bridge cleanly.
+- **Clips:** print them flat on the C profile, 4 walls, 30% infill or more. PETG gives a
+  little and survives being tapped off better than PLA.
 - **Plug:** 2 walls and 5 to 10% infill is enough. Sand or coat it, because layer lines copy
   into the silicone.
 - **Round and box pieces** are solid: print them with low infill.

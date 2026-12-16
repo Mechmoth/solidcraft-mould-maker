@@ -183,7 +183,7 @@ def finish(h):
 
 
 def check_silicone(h, part, rep):
-    pieces = [rep["plug"]] + rep["sleeve"] + [rep["silicone_base"], rep["casting_base"]]
+    pieces = [rep["plug"]] + rep["sleeve"] + [rep["silicone_base"], rep["casting_base"]] + ((rep.get("clips") or {}).get("bodies") or [])
     after = h.tool("measure", summary=True)
     bodies = {b["name"]: b for b in after["bodies"]}
     check(sorted(set(bodies) - {part}) == sorted(pieces), f"plug, two sleeve halves and two bases: {sorted(set(bodies) - {part})}")
@@ -194,7 +194,7 @@ def check_silicone(h, part, rep):
     check(not clashes, f"no piece overlaps another ({clashes[:3]})")
     for s in rep["sizes"]:
         check(all(a <= 300.01 for a in s["size_mm"]), f"{s['piece']} {s['size_mm']} fits the printer")
-    print("silicone:", rep["silicone"], "rods:", rep["rods"], "warnings:", rep["warnings"])
+    print("silicone:", rep["silicone"], "rods:", rep["rods"], "clips:", rep.get("clips"), "warnings:", rep["warnings"])
     h.tool("undo")
     check([b["name"] for b in h.tool("measure", names_only=True)["bodies"]] == [part], "one undo step removes the whole mould")
     h.tool("redo")
@@ -202,8 +202,10 @@ def check_silicone(h, part, rep):
 
 
 def check_box(h, part, rep, params):
-    pieces = rep["walls"] + rep["back"]
+    pieces = rep["walls"] + rep["back"] + ((rep.get("clips") or {}).get("bodies") or [])
     check(len(pieces) == rep["pieces"] and len(pieces) >= 5, f"{len(pieces)} pieces named")
+    if rep.get("clips"):
+        print("clips:", rep["clips"])
     after = h.tool("measure", summary=True)
     bodies = {b["name"]: b for b in after["bodies"]}
     extra_bodies = sorted(set(bodies) - set(pieces) - {part})

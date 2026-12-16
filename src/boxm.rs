@@ -22,6 +22,9 @@ use crate::build::{between, created, spread};
 use crate::geom::{self, add, cross, dot, mul, sub, unit, AxisRays, Rot, V3};
 use crate::{bolt_clearance, round1, Params, Prep, Runner, HOST_CALLS};
 
+/// Width of a wedge clip along its joint.
+const CLIP_W: f64 = 16.0;
+
 const NAMES: [&str; 5] = ["Mould wall 1", "Mould wall 2", "Mould wall 3", "Mould wall 4", "Mould back"];
 /// Pull directions in the working frame: walls -Y, +Y, -X, +X, then the back +Z.
 const DIRS: [V3; 5] = [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
@@ -148,6 +151,46 @@ pub(crate) struct EarSpec {
     /// Chamfer both ends of the ear at 45°, out from the wall, so it prints without support
     /// whichever end of the mould stands on the bed.
     pub chamfer: bool,
+    /// Tangent of the wedge taper on the ears' outer faces (thickest at the wall), for wedge
+    /// clips. 0 for flat ears.
+    pub taper: f64,
+}
+
+/// A wedge clip: a C that slides onto an ear pair from outside and tightens as it is tapped
+/// towards the wall.
+pub(crate) struct ClipSpec {
+    /// Width along the joint.
+    pub width: f64,
+    /// Jaw and spine thickness.
+    pub jaw: f64,
+    pub spine: f64,
+    /// How far in from the ear's outer edge the jaws reach when the clip just touches; it can
+    /// go `travel` further before it reaches the root blocks, to take up print tolerance.
+    pub seat: f64,
+}
+
+impl EarSpec {
+    /// Where an ear half's outer face is, at `a` out from the wall (c > 0 side).
+    pub fn face(&self, a: f64) -> f64 {
+        self.f + (self.fw - a) * self.taper
+    }
+    /// The clip's profile in the ear's (a, c) plane. `extra` widens the + side, for a lug lying
+    /// on that face.
+    pub fn clip_profile(&self, c: &ClipSpec, extra: f64) -> Vec<[f64; 2]> {
+        let (a0, a1, a2) = (c.seat, self.fw + 0.5, self.fw + 0.5 + c.spine);
+        let up = |a: f64| self.face(a) + extra;
+        let dn = |a: f64| -self.face(a);
+        vec![
+            [a0, up(a0)],
+            [a0, up(a0) + c.jaw],
+            [a2, up(a2) + c.jaw],
+            [a2, dn(a2) - c.jaw],
+            [a0, dn(a0) - c.jaw],
+            [a0, dn(a0)],
+            [a1, dn(a1)],
+            [a1, up(a1)],
+        ]
+    }
 }
 
 impl<R: Runner> Bx<'_, R> {
@@ -158,9 +201,18 @@ impl<R: Runner> Bx<'_, R> {
     /// counts.
     pub(crate) fn ear(&mut self, s: &EarSpec, o: V3, e: V3, u: V3, b0: f64, b1: f64, row: &[(bool, f64)]) -> Result<(Vec<String>, Vec<String>, usize, usize), String> {
         let (f, fw, ov, eps) = (s.f, s.fw, s.ov, s.eps);
-        let n = cross(u, e);
-        let ha = self.first("solid.box", json!({"corner": [-ov, b0, eps], "length": fw + ov, "width": b1 - b0, "height": f - eps, "body_name": "Ear"}))?;
-        let hb = self.first("solid.box", json!({"corner": [-ov, b0, -f], "length": fw + ov, "width": b1 - b0, "height": f - eps, "body_name": "Ear"}))?;
+        let (ha, hb) = if s.taper > 0.0 {
+            // Wedge-tapered halves, for clips: thicker towards the wall.
+            let top = s.face(-ov);
+            let pa = vec![[-ov, eps], [fw, eps], [fw, f], [-ov, top]];
+            let pb: Vec<[f64; 2]> = pa.iter().map(|q| [q[0], -q[1]]).collect();
+            (self.profile_body(&pa, b0, b1 - b0, "Ear")?, self.profile_body(&pb, b0, b1 - b0, "Ear")?)
+        } else {
+            (
+                self.first("solid.box", json!({"corner": [-ov, b0, eps], "length": fw + ov, "width": b1 - b0, "height": f - eps, "body_name": "Ear"}))?,
+                self.first("solid.box", json!({"corner": [-ov, b0, -f], "length": fw + ov, "width": b1 - b0, "height": f - eps, "body_name": "Ear"}))?,
+            )
+        };
         let mut drills = Vec::new();
         let (mut bolts, mut dowels) = (0, 0);
         for (is_bolt, at) in row {
@@ -213,16 +265,51 @@ impl<R: Runner> Bx<'_, R> {
                 self.combine(body, &[lo.clone()], "cut", i + 1 < bodies.len())?;
             }
         }
-        let rot = Rot::from_columns(u, e, n);
-        let all: Vec<&String> = a.iter().chain(bb.iter()).collect();
-        let mut mv = json!({"bodies": all, "translate": o});
+        let all: Vec<String> = a.iter().chain(bb.iter()).cloned().collect();
+        self.place(&all, o, e, u)?;
+        Ok((a, bb, bolts, dowels))
+    }
+
+    /// A closed profile in an ear's (a, c) plane, run along the joint from `b` for `len`.
+    pub(crate) fn profile_body(&mut self, pts: &[[f64; 2]], b: f64, len: f64, name: &str) -> Result<String, String> {
+        self.profile_named(pts, b, len, name, false)
+    }
+
+    /// As `profile_body`; with `exact`, the body gets exactly `name` (which must be free).
+    pub(crate) fn profile_named(&mut self, pts: &[[f64; 2]], b: f64, len: f64, name: &str, exact: bool) -> Result<String, String> {
+        self.k += 1;
+        let sk = format!("Mould {} profile mm{}", name.to_lowercase(), self.k);
+        // x along a, y along c: the sketch's normal is x × y = -b, so extrude the other way.
+        self.run("sketch.create", json!({"plane": {"origin": [0.0, b, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": sk}))?;
+        self.run("sketch.line", json!({"points": pts, "closed": true}))?;
+        self.run("sketch.finish", json!({}))?;
+        let args = json!({"sketch": sk, "direction": "negative", "distance": len, "body_name": name});
+        if exact {
+            self.named("solid.extrude", args)
+        } else {
+            self.first("solid.extrude", args)
+        }
+    }
+
+    /// Move bodies built in a joint's own frame (a along `u`, b along `e`, c along u × e) to
+    /// the joint at `o`.
+    pub(crate) fn place(&mut self, bodies: &[String], o: V3, e: V3, u: V3) -> Result<(), String> {
+        let rot = Rot::from_columns(u, e, cross(u, e));
+        let mut mv = json!({"bodies": bodies, "translate": o});
         if !rot.is_none() {
             mv["axis"] = json!(rot.axis);
             mv["angle"] = json!(format!("{} deg", rot.deg));
             mv["origin"] = json!([0, 0, 0]);
         }
         self.run("solid.move", mv)?;
-        Ok((a, bb, bolts, dowels))
+        Ok(())
+    }
+
+    /// One wedge clip, made in place at `at` along the joint, as a body to print.
+    pub(crate) fn clip(&mut self, s: &EarSpec, c: &ClipSpec, o: V3, e: V3, u: V3, at: f64, extra: f64, name: &str) -> Result<String, String> {
+        let body = self.profile_named(&s.clip_profile(c, extra), at - 0.5 * c.width, c.width, name, true)?;
+        self.place(&[body.clone()], o, e, u)?;
+        Ok(body)
     }
 
     pub(crate) fn run(&mut self, cmd: &str, args: Value) -> Result<Value, String> {
@@ -300,11 +387,12 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         .enumerate()
         .map(|(i, (_, _, _, _, len))| {
             let (b0, b1) = if i < 4 { (eps, len - f - 2.0) } else { (f + 2.0, len - f - 2.0) };
-            let mut pos = spread(b0 + 15.0, b1 - 15.0, 150.0, 2);
+            let end = if p.clips() { 0.5 * CLIP_W + 3.0 } else { 15.0 };
+            let mut pos = spread(b0 + end, b1 - end, 150.0, 2);
             if pos.is_empty() {
                 pos = vec![0.5 * (b0 + b1)];
             }
-            let mut v: Vec<(bool, f64)> = if bolt_d > 0.0 { pos.iter().map(|b| (true, *b)).collect() } else { vec![] };
+            let mut v: Vec<(bool, f64)> = if bolt_d > 0.0 || p.clips() { pos.iter().map(|b| (true, *b)).collect() } else { vec![] };
             if dowel_d > 0.0 {
                 v.extend(between(&pos).into_iter().take(1).map(|b| (false, b)));
             }
@@ -312,7 +400,7 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         })
         .collect();
     let holes: usize = rows.iter().map(Vec::len).sum();
-    let planned = prep.calls + 26 + js.len() * 5 + holes + js.iter().filter(|_| holes > 0).count() + prep.finish_calls();
+    let planned = prep.calls + 26 + js.len() * (5 + if p.clips() { 6 } else { 0 }) + 6 + holes + js.iter().filter(|_| holes > 0).count() + prep.finish_calls();
     if planned > HOST_CALLS {
         return Err(format!(
             "This box mould needs about {planned} SolidCraft commands, more than one plugin run may make ({HOST_CALLS}). \
@@ -414,13 +502,34 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         if ka == kb {
             return Err(format!("internal: joint {i} has {} on both sides", NAMES[ka]));
         }
-        let es = EarSpec { f, fw, ov, eps, bolt_d, dowel_d, root: 0.0, pry: 0.0, chamfer: false };
+        let es = EarSpec { f, fw, ov, eps, bolt_d, dowel_d, root: 0.0, pry: 0.0, chamfer: false, taper: if p.clips() { 5f64.to_radians().tan() } else { 0.0 } };
         let (ha, hb, nb, nd) = b.ear(&es, *o, *ed, *u, b0, b1, row)?;
         let (ha, hb) = (ha[0].clone(), hb[0].clone());
         bolts += nb;
         dowels += nd;
         ears[ka].push(ha);
         ears[kb].push(hb);
+    }
+
+    // ---------- one wedge clip, made in place on the first joint; the report says how many ----------
+    let mut clip_bodies = Vec::new();
+    let mut clips_to_print = 0;
+    if p.clips() {
+        let es = EarSpec { f, fw, ov, eps, bolt_d, dowel_d, root: 0.0, pry: 0.0, chamfer: false, taper: 5f64.to_radians().tan() };
+        // At a mitred corner the walls' faces leave the ear at 45°: the jaws keep clear of them.
+        let jaw = 3.5;
+        let cs = ClipSpec { width: CLIP_W, jaw, spine: 5.0, seat: es.face(0.0) + jaw + 1.0 + 4.0 };
+        if cs.seat > fw - 5.0 {
+            return Err(format!(
+                "Flange width {fw:.0} mm is too narrow for clips at this flange thickness: the clip couldn't grip. Use at least {:.0} mm, or bolts.",
+                (cs.seat + 6.0).ceil()
+            ));
+        }
+        clips_to_print = rows.iter().map(|r| r.iter().filter(|(c, _)| *c).count()).sum();
+        let (o, ed, u, _, _) = js[0];
+        if let Some(&(_, at)) = rows[0].iter().find(|(c, _)| *c) {
+            clip_bodies.push(b.clip(&es, &cs, o, ed, u, at, 0.0, &free("Mould clip"))?);
+        }
     }
 
     // ---------- join each piece's ears ----------
@@ -432,7 +541,8 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     }
 
     // ---------- does every piece fit the printer? ----------
-    let all: Vec<String> = pieces.iter().flatten().cloned().collect();
+    let mut all: Vec<String> = pieces.iter().flatten().cloned().collect();
+    all.extend(clip_bodies.iter().cloned());
     let m = b.run("inspect.measure", json!({"bodies": all}))?;
     let mut bed = [p.bed.x, p.bed.y, p.bed.z];
     bed.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -467,7 +577,8 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         "walls": pieces[..4].iter().flatten().cloned().collect::<Vec<_>>(),
         "back": pieces[4],
         "sizes": sizes,
-        "bolts": {"size": p.bolt, "count": bolts},
+        "bolts": if p.clips() { Value::Null } else { json!({"size": p.bolt, "count": bolts}) },
+        "clips": if p.clips() { json!({"bodies": clip_bodies, "to_print": clips_to_print, "note": "tap each clip towards the mould until tight; PETG holds best"}) } else { Value::Null },
         "dowel_holes": {"diameter_mm": p.dowel_diameter, "count": dowels},
         "turned": prep.turn.is_some(),
         "recess_area_mm2": round1(chk.recess_area),
