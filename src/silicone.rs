@@ -18,6 +18,7 @@
 use serde_json::{json, Value};
 
 use crate::boxm::{Bx, ClipSpec, EarSpec};
+use crate::cavity::{self, Core};
 use crate::build::{between, created, spread};
 use crate::geom::{self, grow, hull, inside_depth, simplify, AxisRays, P2, V3};
 use crate::{round1, Params, Prep, Runner, HOST_CALLS};
@@ -127,9 +128,17 @@ pub fn holes(faces: &Value, rays: &AxisRays, lo: V3, hi: V3) -> Vec<Hole> {
 }
 
 pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, String> {
+    build_with(r, p, prep, true)
+}
+
+/// `may_hug`: whether the sleeve may follow the part up its height (it's dropped when the mould
+/// would need more commands than one run may make).
+fn build_with<R: Runner>(r: &mut R, p: &Params, prep: &Prep, may_hug: bool) -> Result<Value, String> {
     let (lo, hi) = (prep.lo, prep.hi);
     let (z0, z1) = (lo[2], hi[2]);
-    let t = p.silicone;
+    // The mesh lies a little inside the part, and outlines are drawn with straight segments: the
+    // mould is built for a little more silicone than asked, so the liner is never thinner.
+    let t = p.silicone + prep.tol + 0.4;
     let w = p.wall;
     let f = p.flange_thickness / 2.0;
     let fw = p.flange_width;
@@ -153,7 +162,6 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     let band = lip + w.max(3.0);
     // Sketches start 1 mm below the open face, so no face of the cut lies on the sleeve's ends.
     let cav = simplify(&grow(&outline, t + tan_a, 15.0), 0.3);
-    let lip_line = simplify(&grow(&outline, t + lip + 1.0, 15.0), 0.3);
     let outer_line = simplify(&grow(&outline, t + w, 15.0), 0.3);
     let band_line = simplify(&grow(&outline, t + band, 15.0), 0.3);
     let foot = grow(&outline, t + band.max(w), 8.0);
@@ -171,6 +179,96 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     // Where the split plane meets the sleeve's outside at the open face.
     let (s_lo, s_hi) = cross_section(&grow(&outline, t + w, 8.0), split_y, if split_y { yc } else { xc });
 
+    // ---------- hugging the part ----------
+    // The sleeve's inside, level by level up the part: the part's outline between neighbouring
+    // levels grown by the silicone thickness, never outside the straight tapered inside, and never
+    // sloping more than about 42° so the halves still print standing on end. Used when it saves
+    // silicone worth having.
+    let ctr: P2 = {
+        let s = outline.iter().fold([0.0, 0.0], |a, q| [a[0] + q[0], a[1] + q[1]]);
+        [s[0] / outline.len() as f64, s[1] / outline.len() as f64]
+    };
+    // Points at most 6 mm apart round the widest outline, so the straight edges between them cut
+    // no corner off.
+    let r_far = outline.iter().map(|q| ((q[0] - ctr[0]).powi(2) + (q[1] - ctr[1]).powi(2)).sqrt()).fold(0.0, f64::max) + t;
+    let n_pts = ((std::f64::consts::TAU * r_far / 6.0).ceil() as usize).clamp(72, 160);
+    let straight_at = |z: f64| grow(&outline, (t + tan_a - (z - z0 + 1.0) * tan_a).max(0.5), 8.0);
+    let angles: Vec<f64> = (0..n_pts).map(|i| std::f64::consts::TAU * i as f64 / n_pts as f64).collect();
+    let part_h = z1 - z0;
+    let nl = ((part_h / 30.0).ceil() as usize).clamp(2, 7);
+    let lz: Vec<f64> = (0..=nl).map(|j| z0 + part_h * j as f64 / nl as f64).collect();
+    let level_vol = |l: &[(f64, Vec<P2>)]| -> f64 {
+        l.windows(2).map(|w| 0.5 * (cavity::area(&w[0].1) + cavity::area(&w[1].1)) * (w[1].0.min(zc) - w[0].0.max(z0)).max(0.0)).sum()
+    };
+    let mut hug: Option<Vec<(f64, Vec<P2>)>> = None;
+    let mut hug_waist = false;
+    let mut hug_saves = 0.0;
+    'hug: {
+        if !may_hug {
+            break 'hug;
+        }
+        let mut rs: Vec<Vec<f64>> = Vec::new();
+        for j in 0..=nl {
+            let band = cavity::band_hull(&prep.mesh, lz[j.saturating_sub(1)], lz[(j + 1).min(nl)]);
+            if band.len() < 3 {
+                break 'hug;
+            }
+            let (grown, st) = (grow(&band, t, 8.0), straight_at(lz[j]));
+            let mut r = Vec::new();
+            for &a in &angles {
+                match (cavity::radial(&grown, ctr, a), cavity::radial(&st, ctr, a)) {
+                    (Some(rp), Some(rc)) => r.push(rp.min(rc)),
+                    _ => break 'hug,
+                }
+            }
+            rs.push(r);
+        }
+        let dz = part_h / nl as f64;
+        for _ in 0..2 {
+            for j in 1..=nl {
+                for i in 0..n_pts {
+                    rs[j][i] = rs[j][i].max(rs[j - 1][i] - 0.9 * dz);
+                }
+            }
+            for j in (0..nl).rev() {
+                for i in 0..n_pts {
+                    rs[j][i] = rs[j][i].max(rs[j + 1][i] - 0.9 * dz);
+                }
+            }
+        }
+        let poly = |r: &[f64]| -> Vec<P2> { angles.iter().zip(r).map(|(a, r)| [ctr[0] + r * a.cos(), ctr[1] + r * a.sin()]).collect() };
+        // From 1 mm below the open face to 1 mm above the sleeve's rim, as the straight inside.
+        let mut lv: Vec<(f64, Vec<P2>)> = vec![(z0 - 1.0, poly(&rs[0]))];
+        for j in 0..=nl {
+            lv.push((lz[j], poly(&rs[j])));
+        }
+        lv.push((zc + 1.0, poly(&rs[nl])));
+        let straight: Vec<(f64, Vec<P2>)> = lv.iter().map(|(z, _)| (*z, straight_at(*z))).collect();
+        let saved = level_vol(&straight) - level_vol(&lv);
+        hug_saves = saved;
+        if saved > 30_000.0 && saved > 0.05 * (level_vol(&straight) - mesh_volume(&prep.mesh)) {
+            hug_waist = (0..nl).any(|j| (0..n_pts).any(|i| rs[j + 1][i] > rs[j][i] + 0.5));
+            hug = Some(lv);
+        }
+    }
+
+    // ---------- cavities towards the rim: a printed core on the casting base fills each ----------
+    let mut bed_max = [p.bed.x, p.bed.y, p.bed.z];
+    bed_max.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut cavities = if p.inner_core { cavity::rim_cavities(&prep.mesh, lo, hi, t, zc) } else { Vec::new() };
+    for c in &mut cavities {
+        if c.core.as_ref().is_some_and(|k| zc + 4.0 - k.tip > bed_max[2]) {
+            c.core = None;
+            c.why = "the casting base and core would be too tall for the printer".into();
+        }
+    }
+    let cores: Vec<Core> = cavities.iter().filter_map(|c| c.core.clone()).collect();
+    let recess_ml = cavity::open_face_recesses(&prep.mesh, lo, hi) / 1000.0;
+    let lip_line = match &hug {
+        Some(lv) => simplify(&grow(&hull(&lv[0].1), lip + 1.0, 15.0), 0.3),
+        None => simplify(&grow(&outline, t + lip + 1.0, 15.0), 0.3),
+    };
+
     // Silicone needed: the tapered inside (Steiner: area of an outline grown by d is A + P d + π d²)
     // and the lip, less the part.
     let (a0, p0) = (area(&outline), perimeter(&outline));
@@ -183,8 +281,19 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         })
         .sum();
     let ring = |d: f64| a0 + p0 * d + std::f64::consts::PI * d * d;
-    let lip_v = 0.5 * lip * (ring(t + lip) - ring(t));
-    let silicone_ml = (cav_v + lip_v - mesh_volume(&prep.mesh)) / 1000.0;
+    let mut lip_v = 0.5 * lip * (ring(t + lip) - ring(t));
+    let cav_v = match &hug {
+        Some(lv) => {
+            let h0 = hull(&lv[0].1);
+            lip_v = 0.5 * lip * (cavity::area(&grow(&h0, lip, 15.0)) - cavity::area(&h0));
+            level_vol(lv)
+        }
+        None => cav_v,
+    };
+    let core_v: f64 = cores.iter().map(|c| c.volume).sum();
+    let silicone_ml = (cav_v + lip_v - mesh_volume(&prep.mesh) - core_v) / 1000.0;
+    let first_pour_ml: f64 =
+        cavities.iter().filter_map(|c| c.core.as_ref().map(|k| c.volume - k.volume_below_rim)).sum::<f64>() / 1000.0;
 
     // ---------- holes ----------
     let rays = AxisRays::new(&prep.mesh);
@@ -252,9 +361,16 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
             hoops.push(z);
         }
     }
-    let planned = prep.calls + calls + 115 + if clips { 40 } else { 0 } + 5 * hoops.len() + 2 * (7 + row.len()) + 2 * across.len() + sockets.len() + prep.finish_calls();
+    let core_calls: usize = cores.iter().map(|c| 3 * c.levels.len() + 10).sum::<usize>() + if cores.is_empty() { 0 } else { 5 };
+    let hug_calls = hug.as_ref().map_or(0, |lv| (2 * lv.len() + 2).saturating_sub(4));
+    let planned = prep.calls + calls + 115 + core_calls + hug_calls + if clips { 40 } else { 0 } + 5 * hoops.len() + 2 * (7 + row.len()) + 2 * across.len() + sockets.len() + prep.finish_calls();
+    if planned > HOST_CALLS && hug.is_some() {
+        r.log("The sleeve follows the outline seen from above only: following the part up its height too would need more commands than one run may make.");
+        return build_with(r, p, prep, false);
+    }
     if planned > HOST_CALLS {
-        return Err(format!("This mould needs about {planned} SolidCraft commands, more than one plugin run may make ({HOST_CALLS})."));
+        let hint = if cores.is_empty() { "" } else { " Set Inner core to Off to build it without the core." };
+        return Err(format!("This mould needs about {planned} SolidCraft commands, more than one plugin run may make ({HOST_CALLS}).{hint}"));
     }
 
     let mut b = Bx { r, calls, k: 0 };
@@ -274,6 +390,24 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         b.run("sketch.finish", json!({}))?;
         let args = json!({"sketch": sk, "distance": dist, "taper": taper, "body_name": name});
         if exact { b.named("solid.extrude", args) } else { b.first("solid.extrude", args) }
+    };
+    // A loft through outlines at heights, each with the same number of points.
+    let loft_body = |b: &mut Bx<R>, levels: &[(f64, Vec<P2>)], hole: &[P2], name: &str, exact: bool| -> Result<String, String> {
+        let mut secs = Vec::new();
+        for (z, line) in levels {
+            b.k += 1;
+            let sk = format!("Mould {} section mm{}", name.to_lowercase(), b.k);
+            b.run("sketch.create", json!({"plane": "XY", "offset": z, "name": sk}))?;
+            b.run("sketch.line", json!({"points": line, "closed": true}))?;
+            if !hole.is_empty() {
+                b.run("sketch.line", json!({"points": hole, "closed": true}))?;
+            }
+            secs.push(json!({"sketch": sk}));
+        }
+        // Creating a sketch finishes the one before, so only the last needs finishing.
+        b.run("sketch.finish", json!({}))?;
+        let args = json!({"sections": secs, "operation": "new", "body_name": name});
+        if exact { b.named("solid.loft", args) } else { b.first("solid.loft", args) }
     };
     let sleeve = outline_body(&mut b, &outer_line, z0, height, -taper_deg, &n_a, true)?;
     let mut adds = vec![outline_body(&mut b, &band_line, z0, lip_h + 3.0, 0.0, "Sleeve foot", false)?];
@@ -298,13 +432,18 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         }
     }
     b.run("solid.combine", json!({"target": sleeve, "tools": adds, "operation": "join"}))?;
-    b.k += 1;
-    let sk = format!("Mould silicone outline mm{}", b.k);
-    b.run("sketch.create", json!({"plane": "XY", "offset": z0 - 1.0, "name": sk}))?;
-    b.run("sketch.line", json!({"points": cav, "closed": true}))?;
-    b.run("sketch.finish", json!({}))?;
-    let cavity = b.first("solid.extrude", json!({"sketch": sk, "distance": height + 2.0, "taper": -taper_deg, "body_name": "Silicone space"}))?;
-    let mut tools = vec![cavity];
+    let space = match &hug {
+        Some(lv) => loft_body(&mut b, lv, &[], "Silicone space", false)?,
+        None => {
+            b.k += 1;
+            let sk = format!("Mould silicone outline mm{}", b.k);
+            b.run("sketch.create", json!({"plane": "XY", "offset": z0 - 1.0, "name": sk}))?;
+            b.run("sketch.line", json!({"points": cav, "closed": true}))?;
+            b.run("sketch.finish", json!({}))?;
+            b.first("solid.extrude", json!({"sketch": sk, "distance": height + 2.0, "taper": -taper_deg, "body_name": "Silicone space"}))?
+        }
+    };
+    let mut tools = vec![space];
     if lip > 0.0 {
         b.k += 1;
         let sl = format!("Mould silicone lip mm{}", b.k);
@@ -407,7 +546,71 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     let ring = outline_body(&mut b, &simplify(&grow(&outline, top + g + rw, 15.0), 0.3), zc - rim_h, rim_h + 0.5, 0.0, "Casting rim", false)?;
     b.run("solid.combine", json!({"target": cast, "tools": [ring], "operation": "join"}))?;
     let pocket = outline_body(&mut b, &simplify(&grow(&outline, top + g, 15.0), 0.3), zc - rim_h - 1.0, rim_h + 1.0, 0.0, "Casting pocket", false)?;
-    b.combine(&cast, &[pocket], "cut", false)?;
+    // ---------- cores: printed apart, pressed into the casting base, hang into the cavities ----------
+    let mut holes_top: Vec<Value> = Vec::new();
+    let mut core_names: Vec<String> = Vec::new();
+    let mut plate_drills = Vec::new();
+    let mut pegs: Vec<(Vec<P2>, P2)> = Vec::new();
+    if !cores.is_empty() {
+        b.r.progress(0.83, "inner core");
+        for (i, c) in cores.iter().enumerate() {
+            let name = free(if i == 0 { "Mould core" } else { "Mould core 2" });
+            let sq = |side: f64| -> Vec<P2> {
+                let h = 0.5 * side;
+                vec![[c.centre[0] - h, c.centre[1] - h], [c.centre[0] + h, c.centre[1] - h], [c.centre[0] + h, c.centre[1] + h], [c.centre[0] - h, c.centre[1] + h]]
+            };
+            // A square hole up the middle: the vent for the air under the tip, and the socket for a
+            // square peg on the casting base that locates the core and keeps it from turning.
+            let body = loft_body(&mut b, &c.levels, &if c.key > 0.0 { sq(c.key) } else { Vec::new() }, &name, true)?;
+            if c.key > 0.0 {
+                pegs.push((sq(c.key - 0.4), c.centre));
+            } else {
+                let vent = b.first(
+                    "solid.cylinder",
+                    json!({"diameter": 3.0, "height": zc + 1.0 - (c.tip - 1.0), "base": [c.centre[0], c.centre[1], c.tip - 1.0], "axis": [0, 0, 1], "body_name": "Core vent"}),
+                )?;
+                b.combine(&body, &[vent], "cut", false)?;
+            }
+            plate_drills.push(b.first("solid.cylinder", json!({"diameter": 3.0, "height": bt + 2.0, "base": [c.centre[0], c.centre[1], zc - 1.0], "axis": [0, 0, 1], "body_name": "Core vent"}))?);
+            core_names.push(body);
+        }
+        // A pour hole over the gap outside the part, square to the split, and vents round it.
+        let top_part = cavity::band_hull(&prep.mesh, z1 - 3.0, z1);
+        let top_space: Vec<P2> = match &hug {
+            Some(lv) => lv.last().unwrap().1.clone(),
+            None => straight_at(zc),
+        };
+        let pour_a = if split_y { 0.5 } else { 0.0 } * std::f64::consts::PI;
+        for (k, d) in [(0, 8.0), (1, 3.0), (2, 3.0), (3, 3.0)] {
+            let a = pour_a + 0.5 * std::f64::consts::PI * (if k == 0 { 0.0 } else { [2.0, 1.0, 3.0][k - 1] });
+            let (Some(rp), Some(rc)) = (cavity::radial(&top_part, ctr, a), cavity::radial(&top_space, ctr, a)) else { continue };
+            let r_ = 0.5 * (rp + rc);
+            let at = [ctr[0] + r_ * a.cos(), ctr[1] + r_ * a.sin()];
+            plate_drills.push(b.first("solid.cylinder", json!({"diameter": d, "height": bt + 1.5, "base": [at[0], at[1], zc - 0.5], "axis": [0, 0, 1], "body_name": "Pour hole"}))?);
+            holes_top.push(json!({"kind": if k == 0 { "pour" } else { "vent" }, "diameter_mm": d}));
+        }
+    }
+
+    plate_drills.insert(0, pocket);
+    b.combine(&cast, &plate_drills, "cut", false)?;
+    // The pegs, 10 mm into the cores, with the vent through them.
+    let mut peg_bodies = Vec::new();
+    for (sqr, at) in &pegs {
+        b.k += 1;
+        let sk = format!("Mould core peg mm{}", b.k);
+        b.run("sketch.create", json!({"plane": "XY", "offset": zc + 0.5, "name": sk}))?;
+        b.run("sketch.line", json!({"points": sqr, "closed": true}))?;
+        let vent: Vec<P2> = (0..12).map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 12.0;
+            [at[0] + 1.6 * a.cos(), at[1] + 1.6 * a.sin()]
+        }).collect();
+        b.run("sketch.line", json!({"points": vent, "closed": true}))?;
+        b.run("sketch.finish", json!({}))?;
+        peg_bodies.push(b.first("solid.extrude", json!({"sketch": sk, "direction": "negative", "distance": 10.5, "body_name": "Core peg"}))?);
+    }
+    if !peg_bodies.is_empty() {
+        b.run("solid.combine", json!({"target": cast, "tools": peg_bodies, "operation": "join"}))?;
+    }
     for h in &sockets {
         let drill = b.first(
             "solid.cylinder",
@@ -497,6 +700,7 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
 
     // ---------- does every piece fit the printer? ----------
     let mut all = vec![plug.clone(), pos_half.clone(), neg_half.clone(), base.clone(), cast.clone()];
+    all.extend(core_names.iter().cloned());
     all.extend(clip_bodies.iter().cloned());
     let m = b.run("inspect.measure", json!({"bodies": all}))?;
     let mut bed = [p.bed.x, p.bed.y, p.bed.z];
@@ -532,10 +736,19 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
     prep.finish(r, &all)?;
 
     let mut warnings = Vec::new();
-    if taper_deg < 0.5 {
+    if taper_deg < 0.5 && hug.is_none() {
         warnings.push(format!(
             "The part has almost no draft ({taper_deg:.1}°), so the sleeve's inside is nearly straight: the liner will be stiff to pull out \
              of the sleeve. Split the halves first, then peel."
+        ));
+    }
+    if hug_waist {
+        warnings.push("The part is narrower lower down, and the sleeve follows it: open the sleeve halves to take the plug out, then close them again before the concrete.".into());
+    }
+    if recess_ml > 20.0 {
+        warnings.push(format!(
+            "The part has a recess of about {recess_ml:.0} mL in the open face: it stands on the silicone base, so silicone can't reach it and it would cast \
+             solid. Choose the opposite face as the open face, and the casting base's core fills it."
         ));
     }
     if slanted > 0 {
@@ -556,9 +769,18 @@ pub fn build<R: Runner>(r: &mut R, p: &Params, prep: &Prep) -> Result<Value, Str
         "pieces": all.len(),
         "clips": if clips { json!({"bodies": clip_bodies, "lug_clips_to_print": lug_clips, "ear_clips_to_print": ear_clips,
                                    "note": "tap each clip towards the wall until tight; PETG holds best"}) } else { Value::Null },
-        "silicone": {"thickness_mm": t, "volume_ml": silicone_ml.round(), "mass_g_at_sg_1_05": (silicone_ml * 1.05).round(),
+        "silicone": {"thickness_mm": p.silicone, "volume_ml": silicone_ml.round(), "mass_g_at_sg_1_05": (silicone_ml * 1.05).round(),
                      "pour_to_mm_above_open_face": round1(height)},
         "taper_deg": (taper_deg * 100.0).round() / 100.0,
+        "sleeve_follows_part": hug.is_some(),
+        "following_saves_ml": (hug_saves / 1000.0).round(),
+        "cavities": cavities.iter().map(|c| json!({"volume_ml": (c.volume / 1000.0).round(), "core": c.core.is_some(),
+            "core_volume_ml": c.core.as_ref().map(|k| (k.volume / 1000.0).round()), "why_not": if c.core.is_some() { Value::Null } else { json!(c.why) }})).collect::<Vec<_>>(),
+        "core": if cores.is_empty() { Value::Null } else { json!({
+            "bodies": core_names,
+            "pour_first_into_cavity_ml": (first_pour_ml / 10.0).ceil() * 10.0,
+            "holes": holes_top,
+            "note": "Push the core onto the casting base's square peg (a drop of glue holds it while you fit it). The casting base goes on before the silicone: pour the first amount into the cavity, lower the casting base and core in and fasten it, then pour the rest through the pour hole until silicone shows at the vents."})},
         "split": if split_y { "across Y" } else { "across X" },
         "rods": rods,
         "bolts": if clips { Value::Null } else { json!({"size": p.bolt, "ear_bolts": bolts.saturating_sub(lug_bolts), "ear_bolt_length_mm": stock(2.0 * f),

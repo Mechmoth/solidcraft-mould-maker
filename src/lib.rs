@@ -13,6 +13,7 @@
 pub mod analysis;
 pub mod boxm;
 pub mod build;
+pub mod cavity;
 pub mod geom;
 pub mod layout;
 pub mod silicone;
@@ -51,6 +52,8 @@ pub struct Params {
     pub pin_angle: f64,
     pub pin_height: f64,
     pub silicone: f64,
+    /// Fill cavities that open towards the rim with a printed core on the casting base.
+    pub inner_core: bool,
 }
 
 /// Clearance hole for a bolt size; `Some(0.0)` for no bolts (clamps); `None` if unknown.
@@ -93,6 +96,7 @@ pub fn parse_params(v: &Value) -> Params {
         pin_angle: num("core_pin_angle", 0.0),
         pin_height: num("core_pin_height", 0.0),
         silicone: num("silicone_thickness", 10.0),
+        inner_core: text("inner_core", "Auto") != "Off",
     }
 }
 

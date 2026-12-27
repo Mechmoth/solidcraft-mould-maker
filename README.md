@@ -69,7 +69,7 @@ For parts with flat or gently curved sides.
 For parts a rigid mould can't release: flutes, texture, small undercuts. A poured silicone liner
 does the moulding; the printed pieces hold it.
 
-The plugin makes five pieces:
+The plugin makes five pieces, and a core for a hollow part:
 
 | Piece | What it's for |
 |---|---|
@@ -77,6 +77,7 @@ The plugin makes five pieces:
 | Sleeve A and B | A 3 mm shell split across the part's narrow sides, with hoops, ears and pry slots |
 | Silicone base | Holds the plug and the sleeve while the silicone is poured; sealing ridge and rod sockets |
 | Casting base | Holds the sleeve and backs the silicone while the concrete is poured |
+| Core | Only for a part with a cavity towards the sleeve's rim: fills it, so the silicone there is a liner |
 
 The run's result lists the silicone needed, the steel rods for any round holes through the part,
 the bolts or clips, and an estimate of the PLA for each piece.
@@ -94,9 +95,31 @@ the bolts or clips, and an estimate of the PLA for each piece.
    trowel flush with the rim.
 4. **Demould.** Pull the rods, unbolt or unclip the sleeve (the pry slots help), peel the silicone off.
 
-The sleeve's inside follows the part's outline grown by the silicone thickness, and tapers at no
-more than the part's own draft, so the liner is never thinner than you set and slides out of the
-sleeve.
+**The sleeve hugs the part.** Its inside follows the part's outline grown by the silicone
+thickness, level by level up the part, so the silicone stays close to the thickness you set
+instead of filling out to the widest point. It slopes no more than about 42°, so the halves still
+print without supports. Where following the part saves little silicone, the sleeve is a plain
+tapered shell. If the part is narrower lower down, open the halves to take the plug out at step 2
+and close them again; the result says so.
+
+### Hollow parts: the core
+
+A part with a cavity that opens towards the sleeve's rim (a wine cooler or vase cast on its
+flat bottom) would fill that cavity with silicone. With **Inner core** on Auto the plugin finds
+each cavity and, when it's worth it, makes a printed **core** that fills it, keeping the silicone
+thickness from the part everywhere. On a 136 mm wine cooler with a 1.9 L cavity the core and the
+hugging sleeve take the silicone from about 3.4 L to 2.2 L.
+
+- The core pushes onto a square peg on the casting base, which locates it and stops it turning.
+  The square hole up its middle vents the air under its tip.
+- With a core, the casting base goes on **before** the silicone: pour the amount the result gives
+  into the cavity, lower the casting base and core in and fasten it, then pour the rest through the
+  8 mm pour hole until silicone shows at the 3 mm vents. Trim the sprues once it's cured.
+- The core stays in for the concrete, backing the liner; the casting comes off it towards the open
+  face.
+- Small or shallow cavities stay silicone (the result says why). A cavity that opens into the open
+  face can't be filled by any open mould: the result warns, and you can pick the opposite face as
+  the open face instead.
 
 ## Clips instead of bolts
 
@@ -124,6 +147,7 @@ Round mould doesn't make clips yet: choose a bolt size, or None for clamps.
 | Flange thickness | 16 mm | 10 mm | Both flanges of a joint together |
 | Bolts | M6 | M5 | Clearance holes for M4, M5, M6 or M8; Clips for printed wedge clips (box and silicone); None for clamps |
 | Dowel pins | 6 mm | 6 mm | One dowel hole per joint; 0 for none |
+| Inner core | | Auto | Auto fills a cavity towards the rim with a printed core; Off leaves it to the silicone |
 | Sectors (round) | 0 | | 0 picks the fewest pieces; 2 to 64 forces a count |
 | Core pin diameter, angle, height (round) | 0 | | One side hole: diameter, direction from +X, centre height from the open face |
 | Part body | | | Body name, if nothing is selected |
@@ -132,6 +156,7 @@ Round mould doesn't make clips yet: choose a bolt size, or None for clamps.
 
 - **Silicone sleeve halves:** stand them on either end. Nothing sticks out flat (hoops, ear ends,
   foot band and lip are all 45°), so they print without supports.
+- **Core:** stand it on its wide end, 2 walls and 10% infill.
 - **Bases:** plate down, supports off. The bolt holes in the lugs bridge cleanly.
 - **Clips:** print them flat on the C profile, 4 walls, 30% infill or more. PETG gives a
   little and survives being tapped off better than PLA.

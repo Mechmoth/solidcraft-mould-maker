@@ -183,7 +183,7 @@ def finish(h):
 
 
 def check_silicone(h, part, rep):
-    pieces = [rep["plug"]] + rep["sleeve"] + [rep["silicone_base"], rep["casting_base"]] + ((rep.get("clips") or {}).get("bodies") or [])
+    pieces = [rep["plug"]] + rep["sleeve"] + [rep["silicone_base"], rep["casting_base"]] + ((rep.get("clips") or {}).get("bodies") or []) + ((rep.get("core") or {}).get("bodies") or [])
     after = h.tool("measure", summary=True)
     bodies = {b["name"]: b for b in after["bodies"]}
     check(sorted(set(bodies) - {part}) == sorted(pieces), f"plug, two sleeve halves and two bases: {sorted(set(bodies) - {part})}")
@@ -194,6 +194,14 @@ def check_silicone(h, part, rep):
     check(not clashes, f"no piece overlaps another ({clashes[:3]})")
     for s in rep["sizes"]:
         check(all(a <= 300.01 for a in s["size_mm"]), f"{s['piece']} {s['size_mm']} fits the printer")
+    # The liner is never thinner than asked: sleeve and casting base (core) keep clear of the plug.
+    t = rep["silicone"]["thickness_mm"]
+    near = [rep["casting_base"]] + rep["sleeve"] + ((rep.get("core") or {}).get("bodies") or [])
+    cl = h.ex("inspect.clearance", bodies=near, against=[rep["plug"]], clearance=t)
+    gaps = {n["b"]: round(n["distance_mm"], 2) for n in cl.get("near", [])}
+    print("closest:", [(n["b"], round(n["distance_mm"], 2), [round(x, 1) for x in n["from"]], [round(x, 1) for x in n["to"]]) for n in cl.get("near", [])])
+    # The plug's mesh is a little inside its true surface, so allow half a millimetre.
+    check(not cl.get("overlaps") and all(d >= t - 0.5 for d in gaps.values()), f"sleeve and casting base keep {t} mm of silicone round the plug (closer: {gaps})")
     print("silicone:", rep["silicone"], "rods:", rep["rods"], "clips:", rep.get("clips"), "warnings:", rep["warnings"])
     h.tool("undo")
     check([b["name"] for b in h.tool("measure", names_only=True)["bodies"]] == [part], "one undo step removes the whole mould")
